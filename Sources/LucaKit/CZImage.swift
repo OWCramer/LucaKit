@@ -104,7 +104,8 @@ public struct CZImage: Sendable {
         width = Int(rd16(d, 8))
         height = Int(rd16(d, 10))
         var bits = Int(rd16(d, 12))
-        guard width > 0, height > 0, width <= 16384, height <= 16384, headerLength <= d.count else {
+        guard width > 0, height > 0, width <= 16384, height <= 16384, headerLength <= d.count,
+              let rgbaSize = Limits.rgbaBytes(width, height) else {
             throw Failure.corrupt("size \(width)×\(height), header \(headerLength)")
         }
         var ox = 0, oy = 0, cw = 0, ch = 0
@@ -119,13 +120,15 @@ public struct CZImage: Sendable {
         canvasWidth = cw
         canvasHeight = ch
         let pixels = width * height
-        var out = [UInt8](repeating: 0, count: pixels * 4)
+        // Made once the data is known to be there, so a header alone can't claim the memory.
+        var out: [UInt8]
 
         switch kind {
         case 0x30: // CZ0
             guard bits == 32 else { throw Failure.unsupported("CZ0 with \(bits) bits") }
             let start = headerLength
             guard start + pixels * 4 <= d.count else { throw Failure.corrupt("CZ0 data short") }
+            out = [UInt8](repeating: 0, count: rgbaSize)
             out.withUnsafeMutableBufferPointer { o in
                 for i in 0..<(pixels * 4) { o[i] = d[start + i] }
             }
@@ -143,7 +146,10 @@ public struct CZImage: Sendable {
                 }
                 offset += colours * 4
             }
-            let raw = kind == 0x31 ? try Self.lzw16(d, from: offset) : try Self.lzw2(d, from: offset)
+            // The LZW output is bounded by what the picture needs.
+            let needed = bits == 4 ? (pixels + 1) / 2 : pixels * max(1, bits / 8)
+            let raw = kind == 0x31 ? try Self.lzw16(d, from: offset, limit: needed) : try Self.lzw2(d, from: offset, limit: needed)
+            out = [UInt8](repeating: 0, count: rgbaSize)
             switch bits {
             case 4:
                 guard raw.count * 2 >= pixels else { throw Failure.corrupt("CZ1 4-bit data short") }
@@ -173,11 +179,12 @@ public struct CZImage: Sendable {
             }
 
         case 0x33: // CZ3
-            let raw = try Self.lzw16(d, from: headerLength)
             let bytesPerPixel = bits >> 3
             guard bytesPerPixel == 3 || bytesPerPixel == 4 else { throw Failure.unsupported("CZ3 with \(bits) bits") }
             let line = width * bytesPerPixel
+            let raw = try Self.lzw16(d, from: headerLength, limit: line * height)
             guard raw.count >= line * height else { throw Failure.corrupt("CZ3 data short") }
+            out = [UInt8](repeating: 0, count: rgbaSize)
             let band = (height + 2) / 3
             var previous = [UInt8](repeating: 0, count: line)
             var current = [UInt8](repeating: 0, count: line)
@@ -201,8 +208,9 @@ public struct CZImage: Sendable {
             }
 
         case 0x34: // CZ4
-            let raw = try Self.lzw16(d, from: headerLength)
+            let raw = try Self.lzw16(d, from: headerLength, limit: pixels * 4)
             guard raw.count >= pixels * 4 else { throw Failure.corrupt("CZ4 data short") }
+            out = [UInt8](repeating: 0, count: rgbaSize)
             let band = (height + 2) / 3
             var prevRGB = [UInt8](repeating: 0, count: width * 3)
             var prevA = [UInt8](repeating: 0, count: width)
@@ -287,14 +295,16 @@ public struct CZImage: Sendable {
         }
     }
 
-    /// One LZW block: `next()` yields codes until it returns nil. The format's dictionary
-    /// gets an entry for every code, the first included (w starts as the first code's string).
-    private static func decodeBlock(_ dict: inout Dictionary, firstCode: Int, out: inout [UInt8],
+    /// One LZW block: `next()` yields codes until it returns nil, or until `out` holds `limit`
+    /// bytes (codes can each repeat a longer string, so a small block could otherwise inflate
+    /// to gigabytes). The format's dictionary gets an entry for every code, the first
+    /// included (w starts as the first code's string).
+    private static func decodeBlock(_ dict: inout Dictionary, firstCode: Int, out: inout [UInt8], limit: Int,
                                     next: () throws -> Int?) throws {
         dict.reset()
         guard firstCode < dict.count else { throw Failure.corrupt("LZW first code") }
         var w = firstCode
-        while let code = try next() {
+        while out.count < limit, let code = try next() {
             let entryFirst: UInt8
             if code < dict.count {
                 dict.write(code, to: &out)
@@ -312,19 +322,21 @@ public struct CZImage: Sendable {
         }
     }
 
-    /// CZ1/CZ3/CZ4: 16-bit little-endian codes, a fresh dictionary per block.
-    static func lzw16(_ d: [UInt8], from: Int) throws -> [UInt8] {
+    /// CZ1/CZ3/CZ4: 16-bit little-endian codes, a fresh dictionary per block. Stops once
+    /// `limit` bytes are out.
+    static func lzw16(_ d: [UInt8], from: Int, limit: Int) throws -> [UInt8] {
         let (table, start) = try blocks(d, from: from)
         var out: [UInt8] = []
-        out.reserveCapacity(table.reduce(0) { $0 + $1.1 })
+        // The table's raw sizes are only a claim: never reserve past what the picture needs.
+        out.reserveCapacity(min(limit, table.reduce(0) { $0 + $1.1 }))
         var offset = start
         var dict = Dictionary()
-        for (codes, _) in table {
+        for (codes, _) in table where out.count < limit {
             guard offset + codes * 2 <= d.count else { throw Failure.corrupt("LZW block short") }
             guard codes > 0 else { continue }
             var i = 0
             let base = offset
-            try decodeBlock(&dict, firstCode: Int(rd16(d, base)), out: &out) {
+            try decodeBlock(&dict, firstCode: Int(rd16(d, base)), out: &out, limit: limit) {
                 guard i < codes else { return nil }
                 defer { i += 1 }
                 return Int(rd16(d, base + i * 2))
@@ -335,12 +347,13 @@ public struct CZImage: Sendable {
     }
 
     /// CZ2: a bit stream, each code 1 flag bit then 15 bits (flag 0) or 18 bits (flag 1).
-    static func lzw2(_ d: [UInt8], from: Int) throws -> [UInt8] {
+    /// Stops once `limit` bytes are out.
+    static func lzw2(_ d: [UInt8], from: Int, limit: Int) throws -> [UInt8] {
         let (table, start) = try blocks(d, from: from)
         var out: [UInt8] = []
         var offset = start
         var dict = Dictionary()
-        for (size, _) in table {
+        for (size, _) in table where out.count < limit {
             guard offset + size <= d.count else { throw Failure.corrupt("LZW2 block short") }
             var bytePos = offset
             var bitPos = 0
@@ -363,7 +376,7 @@ public struct CZImage: Sendable {
             }
             dict.reset()
             var w = 0
-            while let code = pending ?? readCode() {
+            while out.count < limit, let code = pending ?? readCode() {
                 pending = nil
                 let entryFirst: UInt8
                 if code < dict.count {
