@@ -323,6 +323,17 @@ public final class LucaPlayer {
         failure = why
     }
 
+    /// Keeps the frame to return to; a script that calls itself without end stops here
+    /// rather than growing the stack each frame.
+    private func pushCall() -> Bool {
+        guard callStack.count < Limits.callDepth else {
+            finish("\(frame.script.name): calls nested past \(Limits.callDepth)")
+            return false
+        }
+        callStack.append(frame)
+        return true
+    }
+
     @discardableResult
     private func returnFromCall() -> Bool {
         guard let caller = callStack.popLast() else { return false }
@@ -364,12 +375,12 @@ public final class LucaPlayer {
         case .goto(let target):
             jump(to: target)
         case .gosub(_, let target):
-            callStack.append(frame)
+            guard pushCall() else { return }
             jump(to: target)
         case .jump(let script, let target):
             _ = enter(script: script, at: target)
         case .farcall(_, let script, let target):
-            callStack.append(frame)
+            guard pushCall() else { return }
             _ = enter(script: script, at: target)
         case .message(let voice, let japanese, let english, _, _):
             showLine(voice: Int(voice), japanese: japanese, english: english)
@@ -890,8 +901,11 @@ public final class LucaPlayer {
     }
 
     public func restore(_ state: State) throws {
-        frame = Frame(script: try game.script(named: state.position.script), index: state.position.index)
-        callStack = try state.callStack.map { Frame(script: try game.script(named: $0.script), index: $0.index) }
+        // A save is a file: its indices and stack are held to what the player could make.
+        frame = Frame(script: try game.script(named: state.position.script), index: max(0, state.position.index))
+        callStack = try state.callStack.prefix(Limits.callDepth).map {
+            Frame(script: try game.script(named: $0.script), index: max(0, $0.index))
+        }
         variables = state.variables
         strings = state.strings
         layers = state.layers
