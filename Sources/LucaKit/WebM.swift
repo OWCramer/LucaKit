@@ -71,13 +71,13 @@ public struct WebM: Sendable {
             switch id {
             case 0x2AD7B1: scale = Double(reader.uint(start, end))
             case 0x4489: duration = reader.float(start, end)
-            case 0xD7: trackStack?.number = Int(reader.uint(start, end))
+            case 0xD7: trackStack?.number = Int(clamping: reader.uint(start, end))
             case 0x86: trackStack?.codec = String(decoding: bytes[start..<end], as: UTF8.self)
             case 0x63A2: trackStack?.codecPrivate = Data(bytes[start..<end])
-            case 0xB0: trackStack?.width = Int(reader.uint(start, end))
-            case 0xBA: trackStack?.height = Int(reader.uint(start, end))
+            case 0xB0: trackStack?.width = Int(clamping: reader.uint(start, end))
+            case 0xBA: trackStack?.height = Int(clamping: reader.uint(start, end))
             case 0xB5: trackStack?.sampleRate = reader.float(start, end)
-            case 0x9F: trackStack?.channels = Int(reader.uint(start, end))
+            case 0x9F: trackStack?.channels = Int(clamping: reader.uint(start, end))
             case 0xE7: clusterTime = Double(reader.uint(start, end))
             case 0xA3, 0xA1: // SimpleBlock, Block
                 frames.append(contentsOf: Self.block(bytes, data, start, end, clusterTime: clusterTime, scale: scale,
@@ -93,7 +93,8 @@ public struct WebM: Sendable {
         self.duration = duration * scale / 1e9
     }
 
-    /// A block's frames, unpacking Xiph, EBML and fixed-size lacing.
+    /// A block's frames, unpacking Xiph, EBML and fixed-size lacing. A block whose lacing
+    /// runs past its end or adds up past what a size can hold gives no frames.
     private static func block(_ b: [UInt8], _ source: Data, _ start: Int, _ end: Int, clusterTime: Double, scale: Double,
                               simple: Bool) -> [Frame] {
         var r = Reader(bytes: b)
@@ -105,7 +106,10 @@ public struct WebM: Sendable {
         let time = (clusterTime + Double(relative)) * scale / 1e9
         let keyframe = simple ? flags & 0x80 != 0 : true
         var sizes: [Int] = []
-        switch (flags >> 1) & 3 {
+        let lacing = (flags >> 1) & 3
+        // Laced blocks start with the frame count.
+        guard lacing == 0 || r.position < end else { return [] }
+        switch lacing {
         case 0:
             sizes = [end - r.position]
         case 1: // Xiph
@@ -124,17 +128,24 @@ public struct WebM: Sendable {
         case 3: // EBML
             let count = Int(b[r.position]) + 1
             r.position += 1
-            guard var size = r.readSize() else { return [] }
+            guard count >= 2 else { sizes = [end - r.position]; break }
+            guard var size = r.readSize(), size < end else { return [] }
             sizes.append(size)
-            for _ in 1..<(count - 1) {
+            var total = size
+            for _ in 0..<(count - 2) {
                 let before = r.position
-                guard let raw = r.readSize() else { return [] }
+                guard let raw = r.readSize(), r.position <= end else { return [] }
                 let length = r.position - before
                 let bias = (1 << (7 * length - 1)) - 1
-                size += raw - bias
+                // Each size is the last plus a signed difference; any size or running total
+                // past the block can't be real.
+                guard let next = Limits.sum(size, raw - bias), next >= 0, next < end,
+                      let t = Limits.sum(total, next), t <= end else { return [] }
+                size = next
+                total = t
                 sizes.append(size)
             }
-            sizes.append(end - r.position - sizes.reduce(0, +))
+            sizes.append(end - r.position - total)
         default: // fixed
             let count = Int(b[r.position]) + 1
             r.position += 1
@@ -284,6 +295,8 @@ struct OggWriter {
 
     init(serial: UInt32) { self.serial = serial }
 
+    /// The packets on one page, or on as many as their lacing needs: a page holds at most 255
+    /// segments (about 64 KB), and a packet that doesn't fit continues on the next page.
     mutating func page(_ packets: [ArraySlice<UInt8>], granule: UInt64, bos: Bool = false, eos: Bool = false) {
         var segments: [UInt8] = []
         for packet in packets {
@@ -291,17 +304,31 @@ struct OggWriter {
             while left >= 255 { segments.append(255); left -= 255 }
             segments.append(UInt8(left))
         }
-        // A page holds at most 255 segments; the packets here are far smaller.
-        var page: [UInt8] = Array("OggS".utf8) + [0, (bos ? 2 : 0) | (eos ? 4 : 0)]
-        for i in 0..<8 { page.append(UInt8(truncatingIfNeeded: granule >> (8 * UInt64(i)))) }
-        for v in [serial, sequence, 0] { for i in 0..<4 { page.append(UInt8(truncatingIfNeeded: v >> (8 * UInt32(i)))) } }
-        page.append(UInt8(segments.count))
-        page += segments
-        for packet in packets { page += packet }
-        let crc = Self.crc(page)
-        for i in 0..<4 { page[22 + i] = UInt8(truncatingIfNeeded: crc >> (8 * UInt32(i))) }
-        bytes += page
-        sequence += 1
+        let body = packets.reduce(into: [UInt8]()) { $0 += $1 }
+        var segment = 0, offset = 0
+        repeat {
+            let count = min(255, segments.count - segment)
+            let lacing = segments[segment..<(segment + count)]
+            let length = lacing.reduce(0) { $0 + Int($1) }
+            let first = segment == 0, last = segment + count == segments.count
+            // Continued: the page before ended inside a packet (its last segment was 255).
+            let continued = !first && segments[segment - 1] == 255
+            var page: [UInt8] = Array("OggS".utf8)
+                + [0, (continued ? 1 : 0) | (bos && first ? 2 : 0) | (eos && last ? 4 : 0)]
+            // Only the page where the last packet ends carries its granule position.
+            let position = last ? granule : UInt64.max
+            for i in 0..<8 { page.append(UInt8(truncatingIfNeeded: position >> (8 * UInt64(i)))) }
+            for v in [serial, sequence, 0] { for i in 0..<4 { page.append(UInt8(truncatingIfNeeded: v >> (8 * UInt32(i)))) } }
+            page.append(UInt8(count))
+            page += lacing
+            page += body[offset..<(offset + length)]
+            let crc = Self.crc(page)
+            for i in 0..<4 { page[22 + i] = UInt8(truncatingIfNeeded: crc >> (8 * UInt32(i))) }
+            bytes += page
+            sequence &+= 1
+            segment += count
+            offset += length
+        } while segment < segments.count
     }
 
     private static let table: [UInt32] = (0..<256).map { n -> UInt32 in
