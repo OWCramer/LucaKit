@@ -16,6 +16,8 @@ public struct LucaExpression {
 
     private let chars: [Character]
     private var i = 0
+    /// Nesting so far: a long run of `(` or `-` stops at `Limits.expressionDepth`, reading 0.
+    private var depth = 0
     private let variable: Variables
     private let function: Functions
 
@@ -53,6 +55,9 @@ public struct LucaExpression {
     }
 
     private mutating func orExpr() -> Int {
+        guard depth < Limits.expressionDepth else { i = chars.count; return 0 }
+        depth += 1
+        defer { depth -= 1 }
         var v = andExpr()
         while eat("||") { let r = andExpr(); v = (v != 0 || r != 0) ? 1 : 0 }
         return v
@@ -124,15 +129,18 @@ public struct LucaExpression {
         var v = unary()
         while true {
             if eat("*") { v &*= unary() }
-            else if eat("/") { let r = unary(); v = r == 0 ? 0 : v / r }
-            else if eat("%") { let r = unary(); v = r == 0 ? 0 : v % r }
+            else if eat("/") { let r = unary(); v = r == 0 ? 0 : v.dividedReportingOverflow(by: r).partialValue }
+            else if eat("%") { let r = unary(); v = r == 0 ? 0 : v.remainderReportingOverflow(dividingBy: r).partialValue }
             else { return v }
         }
     }
 
     private mutating func unary() -> Int {
+        guard depth < Limits.expressionDepth else { i = chars.count; return 0 }
+        depth += 1
+        defer { depth -= 1 }
         if eat("!") { return unary() == 0 ? 1 : 0 }
-        if eat("-") { return -unary() }
+        if eat("-") { return 0 &- unary() }
         if eat("~") { return ~unary() }
         return primary()
     }
@@ -172,7 +180,7 @@ public struct LucaExpression {
     private mutating func number() -> Int {
         var v = 0
         while i < chars.count, let d = chars[i].wholeNumberValue, chars[i].isASCII {
-            v = v * 10 + d
+            v = v &* 10 &+ d
             i += 1
         }
         return v
