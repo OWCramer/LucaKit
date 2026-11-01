@@ -72,7 +72,7 @@ public final class PAKArchive: @unchecked Sendable {
         if flags & 0x200 != 0 {
             var offset = Int(header.le32(tablePos - 4))
             for _ in 0..<count {
-                guard let end = header[offset...].firstIndex(of: 0) else {
+                guard offset <= header.count, let end = header[offset...].firstIndex(of: 0) else {
                     throw Failure.malformed(url, "name table runs off the header")
                 }
                 names.append(String(decoding: header[offset..<end], as: UTF8.self))
