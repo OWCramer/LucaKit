@@ -88,11 +88,12 @@ public struct LucaTypeset: Sendable {
             let top = p.line * lineHeight + (lineHeight - font.cell) / 2
             for y in 0..<font.cell {
                 let ty = top + y
-                guard ty >= 0, ty < h else { continue }
+                // The info table places cells; the atlas may not hold them.
+                guard ty >= 0, ty < h, p.glyph.cellY + y < font.atlas.height else { continue }
                 let row = (p.glyph.cellY + y) * font.atlas.width + p.glyph.cellX
                 for x in 0..<font.cell {
                     let tx = p.x + x
-                    guard tx >= 0, tx < w else { continue }
+                    guard tx >= 0, tx < w, p.glyph.cellX + x < font.atlas.width else { continue }
                     let a = font.atlas.rgba[(row + x) * 4 + 3]
                     if a > ink[ty * w + tx] { ink[ty * w + tx] = a }
                 }

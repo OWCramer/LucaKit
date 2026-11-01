@@ -296,11 +296,22 @@ public final class LucaGame: @unchecked Sendable {
     }
 
     private func patched(_ name: String) -> Data? {
-        guard let patch else { return nil }
+        guard let patch, let name = Self.looseFileName(name) else { return nil }
+        let folder = patch.standardizedFileURL.path + "/"
         for ext in ["", ".cz", ".ogg"] {
-            let url = patch.appendingPathComponent(name + ext)
+            let url = patch.appendingPathComponent(name + ext).standardizedFileURL
+            // Entry names come from the archive: the file must still be inside the patch folder.
+            guard url.path.hasPrefix(folder) else { continue }
             if let data = try? Data(contentsOf: url) { return data }
         }
         return nil
+    }
+
+    /// An archive entry's name as a loose file in `patch/files`: one path component, or nil
+    /// for a name that would leave the folder (`../`, a separator, a NUL).
+    static func looseFileName(_ name: String) -> String? {
+        guard !name.isEmpty, name != ".", name != "..",
+              !name.contains("/"), !name.contains("\\"), !name.contains("\0") else { return nil }
+        return name
     }
 }
