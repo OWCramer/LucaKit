@@ -30,7 +30,7 @@ let package = Package(
         // Written by the Release workflow.
         builtLibrary("ShioriVPX",
                      version: "0.1.3",
-                     checksum: "0000000000000000000000000000000000000000000000000000000000000000"),
+                     checksum: "97635d28a6324c3b6f27f3284a1fd4a1f331db925c9803ee121ecd5d07639ec0"),
         // Developer tool: lists archives, dumps scripts and exports images from the Mac.
         .executableTarget(name: "luca-cli", dependencies: ["LucaKit"]),
         .testTarget(name: "LucaKitTests", dependencies: ["LucaKit"]),
